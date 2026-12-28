@@ -11,7 +11,7 @@
 #stage.on.reading canvas{visibility:visible}
 </style>
 <header>TREE STUDIO <small>Optical scan</small></header><nav></nav><div id=stage><video autoplay playsinline webkit-playsinline muted></video><canvas width=640 height=420></canvas></div>
-<progress value=0 max=28></progress><div id=stats></div><p role=status id=hint>Start the light pattern in Tree Studio. Face the front of the tree, center the trunk and fit the whole tree in view.</p>
+<progress value=0 max=28></progress><div id=stats></div><small id=meter></small><p role=status id=hint>Start the light pattern in Tree Studio. Face the front of the tree, center the trunk and fit the whole tree in view.</p>
 <div class=row><button id=capture>Start camera</button><button hidden id=accept>Keep view</button><button hidden id=stop>Stop</button></div>
 <small>White: tracking · Blue: identified · Amber: check angle · Mint: 3D estimate</small>
 <div class=row><button id=return hidden>Return to Studio</button><button id=save disabled>Save project</button></div>
@@ -178,14 +178,27 @@ function receiver(count){
   // Store only the pilot pixels, not a ring of full-resolution camera frames.
   let pixels=[];
   function stationary(width){
-    const groups=new Map();
+    // Count connected regions, not the distance between opposite edges of a lamp.
+    const labels=new Map(), groups=new Map();
     for(const p of pixels){
       const n=p.word>>4;
-      if(!n||n>count||(p.word&15)!==((n^(n>>4)^(n>>8))&15))continue;
-      const x=p.index%width,y=Math.floor(p.index/width);
-      const spot=groups.get(n)||{x:0,y:0,x0:x,y0:y,size:0};
-      if(Math.hypot(x-spot.x0,y-spot.y0)>10)spot.split=true;
-      spot.x+=x;spot.y+=y;spot.size++;groups.set(n,spot);
+      if(n&&n<=count&&(p.word&15)===((n^(n>>4)^(n>>8))&15))labels.set(p.index,n);
+    }
+    for(const [index,n] of labels){
+      labels.delete(index);queue[0]=index;
+      let end=1,x=0,y=0;
+      for(let j=0;j<end;j++){
+        const q=queue[j];x+=q%width;y+=Math.floor(q/width);
+        for(const v of [q-width,q+width,q-1,q+1]){
+          if(labels.get(v)!==n||Math.abs(q%width-v%width)>1)continue;
+          labels.delete(v);queue[end++]=v;
+        }
+      }
+      if(end<3)continue;
+      const previous=groups.get(n);
+      if(!previous)groups.set(n,{x,y,size:end,split:end>Math.max(1024,mask.length/150)});
+      else if(Math.hypot(x/end-previous.x/previous.size,y/end-previous.y/previous.size)>10)previous.split=true;
+      else{previous.x+=x;previous.y+=y;previous.size+=end}
     }
     return groups;
   }
@@ -208,7 +221,7 @@ function receiver(count){
       if(t-greenSince>=140&&rb>=Math.min(10,count*2)){start=t;tracks=pilot.map(p=>({...p,word:0}))}
       pilot=null;greenSince=null;
     }
-    if(start===null)return {k:0};
+    if(start===null)return {k:0,green:g,colors:rb};
     const offset=t-start-k*160;
     if(offset>126||t<start){reset();return {miss:true,k:0}}
     if(offset>=44){
@@ -264,14 +277,33 @@ function update(){
   b.textContent=names[i]+(project?.views[i].some(Boolean)?' ✓':'');b.setAttribute('aria-current',i===side);b.disabled=busy;
  }
  $('#accept').hidden=!trial;$('#stop').hidden=!running;$('#save').disabled=!seen;
- $('#return').hidden=!linked||!seen;$('#capture').disabled=busy;
- $('#capture').textContent=busy?'Reading…':trial&&running?'Retry':running?'Read '+names[side]:'Start camera';
+ $('#return').hidden=!linked||!seen;$('#capture').disabled=false;
+ $('#capture').textContent=busy?'Pause read':trial&&running?'Retry':running?'Read '+names[side]:'Start camera';
 }
 function mark(p,color){g.strokeStyle=color;g.lineWidth=2;g.beginPath();g.arc(p.x,p.y,5,0,7);g.stroke()}
 function release(){clearTimeout(watch);serial++;running=busy=false;v.srcObject?.getTracks().forEach(t=>t.stop());v.srcObject=null;rx?.reset();update()}
-function read(){trial=null;busy=true;rx.reset();$('progress').value=0;say('Hold still for green, then keep steady for five seconds.');update()}
+let analyzed=0,started=0,lastReport=0,lastSignal=0,timeout;
+function read(){
+ trial=null;busy=true;rx.reset();$('progress').value=0;
+ analyzed=0;started=lastSignal=performance.now();lastReport=0;
+ $('#meter').textContent='Starting decoder…';say(`Reading ${names[side]}. Center the trunk and hold still for green.`);update();
+ clearInterval(timeout);let previous=-1;
+ timeout=setInterval(()=>{
+  if(!busy){clearInterval(timeout);return}
+  if(previous===analyzed)say('No new camera frames. Stop and restart the camera.');
+  previous=analyzed;
+ },2000);
+}
 function handle(step){
  $('progress').value=step.k;
+ const now=performance.now();analyzed++;
+ if(step.pilot||step.tracks||step.points||step.miss)lastSignal=now;
+ if(now-lastReport>=350||step.points){
+  lastReport=now;
+  const rate=Math.round(1000*analyzed/Math.max(1,now-started));
+  $('#meter').textContent=`${analyzed} frames analyzed · ${rate} fps · ${step.k}/28 symbols`;
+  if(now-lastSignal>6500)say('No green sync. Check that the tree is flashing green then red/blue. Fill the frame and avoid colored backgrounds.');
+ }
  if(step.miss)say('Frame missed. Hold still for the next green pulse.');
  if(step.pilot)say('Green detected. Hold still.');
  if(step.tracks){for(const p of step.tracks)mark(p,'white');say(`${step.tracks.length} tracks · keep still`)}
@@ -298,7 +330,7 @@ function loop(id,last=-1){
  requestAnimationFrame(()=>loop(id,last));
 }
 $('#capture').onclick=async()=>{
- if(running){read();return}
+ if(running){if(busy){busy=false;rx.reset();say('Paused. Tap Read when ready.');update()}else read();return}
  if(!navigator.mediaDevices?.getUserMedia){say('Open the downloaded file in your full browser, or use the HTTPS scanner.');return}
  const id=++serial;$('#capture').disabled=true;say('Allow camera access when prompted…');
  try{
@@ -314,7 +346,7 @@ $('#capture').onclick=async()=>{
   if(project&&(w!==c.width||h!==c.height))throw Error('Restore the original phone orientation.');
   c.width=buffer.width=w;c.height=buffer.height=h;if(!$('#fov').value)$('#fov').value=w<h?43:65;
   if(!project)init();running=true;s.getVideoTracks()[0].onended=()=>{if(id===serial){release();say('Camera disconnected. Tap Start camera to reconnect.')}};
-  trial=null;say(`Center the trunk and level the phone. Tap Read ${names[side]} when ready.`);update();loop(id);
+  read();loop(id);
  }catch(e){if(id===serial){release();say(e.name==='NotAllowedError'?'Allow camera access in browser settings and retry.':e.message)}}
 };
 function keep(){
@@ -329,6 +361,7 @@ function keep(){
  }
  project.raw=raw;project.final=raw.slice();project.quality=quality;
  for(const input of document.querySelectorAll('input'))input.disabled=true;
+ $('#meter').textContent='View kept. 3D needs two adjacent sides.';
  const next=project.views.findIndex(a=>!a.some(Boolean));
  if(next<0){
   release();
