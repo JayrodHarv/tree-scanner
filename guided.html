@@ -1,0 +1,326 @@
+<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Tree Studio · Guided scan</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:600px;padding:18px;background:#10131c;color:#f3f4ff;font:16px/1.45 system-ui}header,nav,.row{display:flex;align-items:center;gap:8px;margin:12px 0}header{justify-content:space-between;color:#bcafff;font-weight:700}small,summary{color:#b9bfd1}button,input,a{font:inherit;color:inherit;background:#262b3d;border:1px solid #444962;padding:11px;border-radius:12px;text-align:center;min-width:0}button,a{flex:1;cursor:pointer}a{text-decoration:none}button:disabled{opacity:.48}button[aria-current=true],#capture,#return{background:#bcafff;color:#151229;font-weight:650}nav button{font-size:14px;padding:10px 1px}canvas{width:100%;height:43vh;object-fit:contain;background:#080a10;border-radius:16px}progress{width:100%;accent-color:#77e6c4;height:9px}p{margin:10px 0}label{display:flex;justify-content:space-between;align-items:center;margin:8px 0}input{width:110px}#stats{color:#7eeacc}details{margin:16px 0}#hint{min-height:46px}h2{margin:10px 0}summary{cursor:pointer}
+</style>
+<header>TREE STUDIO <small>Optical scan</small></header><nav></nav><video hidden playsinline muted></video><canvas width=640 height=420></canvas>
+<progress value=0 max=28></progress><div id=stats></div><p role=status id=hint>Start the light pattern in Tree Studio. Face the front of the tree, center the trunk and fit the whole tree in view.</p>
+<div class=row><button id=capture>Start camera</button><button hidden id=accept>Keep view</button><button hidden id=stop>Stop</button></div>
+<small>White: tracking · Blue: identified · Amber: check angle · Mint: 3D estimate</small>
+<div class=row><button id=return hidden>Return to Studio</button><button id=save disabled>Save project</button></div>
+<details id=settings><summary>Setup &amp; framing</summary><p>Walk to the tree’s right, then back, then left. Stop at quarter turns. Keep the phone level, centered and at the same height and distance each time. Do not rotate the tree too.</p>
+<label>Lights<input id=count type=number value=550 min=1 max=1023></label><label>Distance to trunk · mm<input id=distance type=number value=1905 min=1 max=1000000></label><label>Horizontal field of view · °<input id=fov type=number min=1 max=179 step=any></label>
+<small>FOV defaults to a rough estimate from orientation. Use your camera’s actual horizontal angle in this orientation if known. The measured distance sets map scale. Keep camera zoom fixed.</small></details>
+<p><small>Colored lights flash during capture. Keep photosensitive viewers away. No video is saved or transmitted. Stop the lights in Tree Studio or with remote Power.</small></p>
+<script>
+function scanEngine() {
+  const distance=(a,b)=>Math.hypot(...a.map((v,i)=>v-b[i]));
+  function detect({pixels,background,width:w,height:h,threshold,crop}) {
+    // Score small neighborhoods, not single hot pixels. Keep a second peak for ambiguity.
+    const step=Math.max(2,Math.round(h/300)),cols=Math.ceil(w/step);
+    const sums=new Float32Array(cols*Math.ceil(h/step)),edge=Math.floor(w*crop/100);
+    function intensity(k) {
+      return ((pixels[k]+2*pixels[k+1]+pixels[k+2])-(background?background[k]+2*background[k+1]+background[k+2]:0))/4;
+    }
+    for(let y=0;y<h;y++) {
+      const row=Math.floor(y/step)*cols;
+      for(let x=edge,k=(y*w+edge)*4;x<w-edge;x++,k+=4) {
+        const v=intensity(k);
+        if(v>=threshold) sums[row+Math.floor(x/step)]+=v;
+      }
+    }
+    let best=0,peak=0;
+    for(let i=0;i<sums.length;i++) if(sums[i]>peak){best=i;peak=sums[i];}
+    if(!peak) return null;
+    const bx=best%cols,by=Math.floor(best/cols),r=step*4;
+    let other=0,total=0,sx=0,sy=0,max=0,count=0;
+    for(let i=0;i<sums.length;i++) if(sums[i]>other && (Math.abs(i%cols-bx)>4 || Math.abs(Math.floor(i/cols)-by)>4)) other=sums[i];
+    for(let y=Math.max(0,by*step-r);y<Math.min(h,by*step+r);y++)
+      for(let x=Math.max(edge,bx*step-r);x<Math.min(w-edge,bx*step+r);x++) {
+        const v=intensity((y*w+x)*4);
+        if(v<threshold) continue;
+        count++;const weight=v*v;total+=weight;sx+=x*weight;sy+=y*weight;max=Math.max(max,v);
+      }
+    const confidence=Math.min(1,count/5,max/160)*(1-.85*other/peak);
+    return {x:sx/total,y:sy/total,confidence,brightness:Math.round(max)};
+  }
+  // Weighted closest intersection of camera rays. Reject nearly parallel rays.
+  function fit(rays) {
+    const a=Array.from({length:3},()=>[0,0,0,0]);
+    for(const {d,o,weight} of rays) for(let i=0;i<3;i++) for(let j=0;j<3;j++) {
+      const p=weight*(Number(i===j)-d[i]*d[j]);
+      a[i][j]+=p;a[i][3]+=p*o[j];
+    }
+    for(let i=0;i<3;i++) {
+      for(let j=i+1;j<3;j++) if(Math.abs(a[j][i])>Math.abs(a[i][i])) [a[i],a[j]]=[a[j],a[i]];
+      const pivot=a[i][i];if(Math.abs(pivot)<1e-5) return null;
+      for(let k=i;k<4;k++) a[i][k]/=pivot;
+      for(let j=0;j<3;j++) if(j!==i) {
+        const factor=a[j][i];for(let k=i;k<4;k++) a[j][k]-=a[i][k]*factor;
+      }
+    }
+    return a.map(row=>row[3]);
+  }
+  function solve({views,config}) {
+    const {distance:D,width,height,fov,rotation,calibration}=config;
+    const K=calibration?.K,fx=K?.[0][0]??width/2/Math.tan(fov*Math.PI/360),fy=K?.[1][1]??fx;
+    const cx=K?.[0][2]??width/2,cy=K?.[1][2]??height/2;
+    const [k1=0,k2=0,p1=0,p2=0,k3=0]=calibration?.distCoeffs??[];
+    function distort(x,y) {
+      const r=x*x+y*y,g=1+r*(k1+r*(k2+r*k3));
+      return [x*g+2*p1*x*y+p2*(r+2*x*x),y*g+p1*(r+2*y*y)+2*p2*x*y];
+    }
+    const raw=[],quality=[];
+    for(let id=0;id<views[0].length;id++) {
+      const rays=[];
+      views.forEach((v,i)=>{
+        const p=v[id];if(!p || p.confidence<.1) return;
+        const c=[1,0,-1,0][i],s=[0,1,0,-1][i]*rotation;
+        const u=(p.x-cx)/fx,t=(p.y-cy)/fy;let x=u,y=t;
+        if(calibration) for(let j=0;j<10;j++){const [a,b]=distort(x,y);x+=u-a;y+=t-b;}
+        const len=Math.hypot(x,1,y);if(!Number.isFinite(len)) return;
+        const d=[(c*x+s)/len,(c-s*x)/len,-y/len];
+        function error([X,Y,Z]) {
+          const depth=D+s*X+c*Y;if(depth<=0) return Infinity;
+          const [a,b]=distort((c*X-s*Y)/depth,-Z/depth);
+          return Math.hypot(a*fx+cx-p.x,b*fy+cy-p.y);
+        }
+        rays.push({d,o:[-D*s,-D*c,0],weight:p.confidence,error});
+      });
+      let best=null;
+      // Only discard a bad observation when at least three others support a point.
+      const sets=[rays];if(rays.length===4) rays.forEach(r=>sets.push(rays.filter(q=>q!==r)));
+      for(const set of sets) {
+        if(set.length<2) continue;
+        const p=fit(set);if(!p || !p.every(Number.isFinite)) continue;
+        const error=set.reduce((sum,r)=>sum+r.error(p),0)/set.length;
+        const cost=error+(rays.length-set.length)*3;
+        if(Number.isFinite(cost) && (!best || cost<best.cost)) best={p,cost,error,used:set.length};
+      }
+      raw.push(best?.p??null);
+      quality.push({used:best?.used??0,error:best?.error??null,views:rays.length,weak:rays.some(r=>r.weight<.5)});
+    }
+    const valid=raw.filter(Boolean);
+    if(valid.length) {
+      const origin=[0,0,Infinity];
+      for(const p of valid){origin[0]+=p[0]/valid.length;origin[1]+=p[1]/valid.length;origin[2]=Math.min(origin[2],p[2]);}
+      for(const p of valid) for(let i=0;i<3;i++) p[i]-=origin[i];
+    }
+    return {raw,quality};
+  }
+  function interpolate(a,b,f){return a.map((v,i)=>v+(b[i]-v)*f);}
+  function suggest({raw,quality,limit}) {
+    const out=raw.map((p,i)=>{
+      if(!p || quality[i]?.error>8) return null;
+      const a=raw[i-1],b=raw[i+1];
+      return a && b && distance(a,p)>limit && distance(b,p)>limit && distance(a,b)<=2*limit?null:p;
+    });
+    let left=-1;
+    for(let i=0;i<out.length;i++) if(out[i]) {
+      if(left>=0 && distance(out[i],out[left])<=limit*(i-left))
+        for(let k=left+1;k<i;k++) out[k]=interpolate(out[left],out[i],(k-left)/(i-left));
+      left=i;
+    }
+    return out.map((p,i)=>p??raw[i]);
+  }
+  return {solve,detect,suggest,distance,interpolate};
+}
+
+
+// Optical receiver. All times are camera media timestamps in milliseconds.
+function receiver(count){
+  let mask,queue,pilot,start,tracks,k,greenSince;
+  function reset(){pilot=null;start=null;tracks=[];k=0;greenSince=null}
+  reset();
+  function blobs(w,h,green){
+    const out=[];
+    for(let i=0;i<mask.length;i++){
+      if(!mask[i]||(mask[i]===2)!==green)continue;
+      const color=mask[i];let end=1,x=0,y=0;
+      queue[0]=i;mask[i]=0;
+      for(let j=0;j<end;j++){
+        const q=queue[j];x+=q%w;y+=Math.floor(q/w);
+        for(const v of [q-1,q+1,q-w,q+w])if(mask[v]===color&&Math.abs(v%w-q%w)<=1){mask[v]=0;queue[end++]=v}
+      }
+      if(end>=2&&end<Math.max(100,w*h/200))out.push({x:x/end,y:y/end,bit:color===3?1:0});
+      if(out.length>count*3+60)return [];
+    }
+    return out;
+  }
+  function match(spots){
+    const grid=new Map(),key=(x,y)=>Math.floor(x/10)+4096*Math.floor(y/10);
+    for(const p of spots){const b=key(p.x,p.y);if(!grid.has(b))grid.set(b,[]);grid.get(b).push(p)}
+    for(const t of tracks){
+      let best=100,next=Infinity;t.hit=null;
+      const b=key(t.x,t.y);
+      for(const d of [-4096,0,4096])for(const e of [-1,0,1])for(const p of grid.get(b+d+e)||[]){
+        const dist=(p.x-t.x)**2+(p.y-t.y)**2;
+        if(dist<best){next=best;best=dist;t.hit=p}else next=Math.min(next,dist);
+      }
+      if(next<best*1.8+2)t.hit=null;
+      if(t.hit)t.hit.used=(t.hit.used||0)+1;
+    }
+    tracks=tracks.filter(t=>{
+      const p=t.hit;if(!p||p.used!==1)return false;
+      t.x=p.x;t.y=p.y;
+      if(k%2)return p.bit!==t.bit;
+      t.word|=p.bit<<(k/2);t.bit=p.bit;return true;
+    });
+  }
+  // A steady view can resolve adjacent lamps even when two blobs merge for a symbol.
+  // Store only the pilot pixels, not a ring of full-resolution camera frames.
+  let pixels=[];
+  function stationary(width){
+    const groups=new Map();
+    for(const p of pixels){
+      const n=p.word>>4;
+      if(!n||n>count||(p.word&15)!==((n^(n>>4)^(n>>8))&15))continue;
+      const x=p.index%width,y=Math.floor(p.index/width);
+      const spot=groups.get(n)||{x:0,y:0,x0:x,y0:y,size:0};
+      if(Math.hypot(x-spot.x0,y-spot.y0)>10)spot.split=true;
+      spot.x+=x;spot.y+=y;spot.size++;groups.set(n,spot);
+    }
+    return groups;
+  }
+  function frame(a,w,h,t){
+    if(mask?.length!==w*h){mask=new Uint8Array(w*h);queue=new Int32Array(w*h);reset()}
+    let g=0,rb=0;
+    for(let i=0,j=0;i<mask.length;i++,j+=4){
+      const r=a[j],v=a[j+1],b=a[j+2];
+      if(v-Math.max(r,b)>34){mask[i]=2;g++}
+      else if(Math.abs(r-b)>38&&Math.max(r,b)>v+15){mask[i]=r>b?1:3;rb++}
+      else mask[i]=0;
+    }
+    if(g>=Math.min(25,count*2)&&g>rb){
+      if(start!==null)reset();greenSince??=t;
+      pixels=[];
+      if(g<50000)for(let i=0;i<mask.length;i++)if(mask[i]===2)pixels.push({index:i,word:0});
+      pilot=blobs(w,h,true);return {pilot,k:0};
+    }
+    if(pilot){
+      if(t-greenSince>=140&&rb>=Math.min(10,count*2)){start=t;tracks=pilot.map(p=>({...p,word:0}))}
+      pilot=null;greenSince=null;
+    }
+    if(start===null)return {k:0};
+    const offset=t-start-k*160;
+    if(offset>126||t<start){reset();return {miss:true,k:0}}
+    if(offset>=44){
+      pixels=pixels.filter(p=>{
+        const color=mask[p.index];if(color!==1&&color!==3)return false;
+        if(k%2)return p.color!==color;
+        p.color=color;if(color===3)p.word|=1<<(k/2);return true;
+      });
+      match(blobs(w,h,false));k++;
+    }
+    if(k<28)return {k,tracks};
+    const unique=new Map();
+    for(const {word,x,y} of tracks){
+      const n=word>>4;if(!n||n>count||(word&15)!==((n^(n>>4)^(n>>8))&15))continue;
+      unique.set(n,unique.has(n)?null:{id:n-1,x,y,confidence:0.8});
+    }
+    for(const [n,p] of stationary(w)){
+      if(p.size<3)continue;
+      const x=p.x/p.size,y=p.y/p.size,tracked=unique.get(n);
+      if(p.split||(tracked&&Math.hypot(x-tracked.x,y-tracked.y)>6))unique.set(n,null);
+      else if(!unique.has(n))unique.set(n,{id:n-1,x,y,confidence:0.65});
+    }
+    reset();return {points:[...unique.values()].filter(Boolean),k:28};
+  }
+  return {frame,reset};
+}
+if(typeof module!=='undefined')module.exports={receiver};
+
+const $=s=>document.querySelector(s),v=$('video'),c=$('canvas'),g=c.getContext('2d',{willReadFrequently:true}),hint=$('#hint');
+const params=new URLSearchParams(location.hash.slice(1)),origin=params.get('from'),nonce=params.get('token');
+const linked=!!(opener&&nonce&&/^https?:\/\/[^/]+$/.test(origin));
+for(const key of ['count','distance','fov'])if(params.has(key))$('#'+key).value=params.get(key);
+const names=['Front','Right','Back','Left'],engine=scanEngine();
+let side=0,project,rx,trial,serial=0,running=false,busy=false;
+const say=s=>hint.textContent=s;
+function init(){
+ const n=+$('#count').value;
+ if(!['count','distance','fov'].every(k=>$('#'+k).value&&$('#'+k).checkValidity()))throw Error('Check light count, distance and field of view in Setup.');
+ project={version:1,ledCount:n,config:{distance:+$('#distance').value,fov:+$('#fov').value,width:c.width,height:c.height,rotation:-1},views:names.map(()=>Array(n).fill(null)),quality:[],raw:Array(n).fill(null),final:Array(n).fill(null),stale:false};
+ rx=receiver(n);
+}
+function update(){
+ const n=project?.ledCount||+$('#count').value;
+ const seen=project?project.quality.filter(q=>q.views).length:0;
+ const good=project?.raw.filter(Boolean).length||0;
+ $('#stats').textContent=`${seen} / ${n} seen · ${good} mapped · ${seen-good} need another angle · ${n-seen} unseen`;
+ for(const [i,b] of [...$('nav').children].entries()){
+  b.textContent=names[i]+(project?.views[i].some(Boolean)?' ✓':'');b.setAttribute('aria-current',i===side);b.disabled=busy;
+ }
+ $('#accept').hidden=!trial;$('#stop').hidden=!running;$('#save').disabled=!seen;
+ $('#return').hidden=!linked||!seen;$('#capture').disabled=busy;
+ $('#capture').textContent=busy?'Reading…':trial&&running?'Retry':running?'Read '+names[side]:'Start camera';
+}
+function mark(p,color){g.strokeStyle=color;g.lineWidth=2;g.beginPath();g.arc(p.x,p.y,5,0,7);g.stroke()}
+function release(){serial++;running=busy=false;v.srcObject?.getTracks().forEach(t=>t.stop());v.srcObject=null;rx?.reset();update()}
+function read(){trial=null;busy=true;rx.reset();$('progress').value=0;say('Hold still for green, then keep steady for five seconds.');update()}
+function handle(step){
+ $('progress').value=step.k;
+ if(step.miss)say('Frame missed. Hold still for the next green pulse.');
+ if(step.pilot)say('Green detected. Hold still.');
+ if(step.tracks){for(const p of step.tracks)mark(p,'white');say(`${step.tracks.length} tracks · keep still`)}
+ if(!step.points)return;
+ if(!step.points.length){say('No codes. Move closer or reduce glare. Waiting for green.');return}
+ trial=step.points;busy=false;
+ for(const p of trial){const q=project.quality[p.id];mark(p,project.raw[p.id]?'#77e6c4':q?.views?'#ffc16d':'#73baff')}
+ say(`${trial.length} IDs at ${names[side].toLowerCase()}. Keep this view or retry if spots are missing.`);update();
+}
+function loop(id,time){
+ if(id!==serial||!running)return;
+ if(!trial&&v.readyState>=2){
+  g.drawImage(v,0,0,c.width,c.height);
+  if(busy)handle(rx.frame(g.getImageData(0,0,c.width,c.height).data,c.width,c.height,time));
+  else{g.fillStyle='#ffffff88';g.fillRect(c.width/2,0,1,c.height);g.fillRect(0,c.height/2,c.width,1)}
+ }
+ if(v.requestVideoFrameCallback)v.requestVideoFrameCallback((_,m)=>loop(id,m.mediaTime*1000));else requestAnimationFrame(()=>loop(id,v.currentTime*1000));
+}
+$('#capture').onclick=async()=>{
+ if(running){read();return}
+ if(!navigator.mediaDevices?.getUserMedia){say('Open the downloaded file in your full browser, or use the HTTPS scanner.');return}
+ const id=++serial;$('#capture').disabled=true;
+ try{
+  const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280}}});
+  if(id!==serial){s.getTracks().forEach(t=>t.stop());return}
+  v.srcObject=s;await v.play();if(id!==serial)return;
+  const scale=800/Math.max(v.videoWidth,v.videoHeight),w=Math.round(v.videoWidth*scale),h=Math.round(v.videoHeight*scale);
+  if(project&&(w!==c.width||h!==c.height))throw Error('Restore the original phone orientation.');
+  c.width=w;c.height=h;if(!$('#fov').value)$('#fov').value=w<h?43:65;
+  if(!project)init();running=true;s.getVideoTracks()[0].onended=()=>{if(id===serial)release()};
+  trial=null;say(`Center the trunk and level the phone. Tap Read ${names[side]} when ready.`);update();loop(id,v.currentTime*1000);
+ }catch(e){if(id===serial){release();say(e.name==='NotAllowedError'?'Allow camera access in browser settings and retry.':e.message)}}
+};
+function keep(){
+ const view=Array(project.ledCount).fill(null);for(const p of trial)view[p.id]=p;
+ if(project.views[side].some(Boolean)&&!confirm(`Replace ${names[side]} (${project.views[side].filter(Boolean).length} IDs) with this capture (${trial.length} IDs)?`))return;
+ project.views[side]=view;trial=null;
+ const {raw,quality}=engine.solve(project);
+ // Opposite views alone are not reliable depth evidence.
+ for(let i=0;i<raw.length;i++){
+  const has=j=>project.views[j][i];
+  if(!(has(0)||has(2))||!(has(1)||has(3))||quality[i].error>8){raw[i]=null;quality[i].weak=true}
+ }
+ project.raw=raw;project.final=raw.slice();project.quality=quality;
+ for(const input of document.querySelectorAll('input'))input.disabled=true;
+ const next=project.views.findIndex(a=>!a.some(Boolean));
+ if(next<0){
+  release();
+  const scores=project.views.map((v,j)=>v.reduce((sum,p,i)=>sum+(!raw[i]&&!p&&(project.views[(j+1)%4][i]||project.views[(j+3)%4][i])?1:0),0));
+  const best=Math.max(...scores);
+  say((best?`Try ${names[scores.indexOf(best)]} again for up to ${best} missing angles. `:'Four sides captured. ')+(linked?'Return to Studio for review.':'Save project, then use Open JSON in Tree Studio.'));
+ }
+ else{side=next;say(`Move to ${names[side]}. Match the height, distance and framing, then tap Read.`)}
+ update();
+}
+$('#accept').onclick=keep;$('#stop').onclick=()=>{release();say('Camera off. Kept views are still here.')};
+for(const [i,name] of names.entries()){
+ const b=document.createElement('button');$('nav').append(b);b.onclick=()=>{side=i;trial=null;say(`Face ${name}. A kept retake replaces only this side.`);update()};
+}
+for(const input of document.querySelectorAll('input'))input.onchange=()=>{if(project){try{init()}catch(e){say(e.message);release();project=null}}update()};
+$('#save').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(project)],{type:'application/json'}));a.download='tree-scan.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000)};
+$('#return').onclick=()=>{release();opener?.postMessage({type:'optical',nonce,project},origin);say('Switch to Tree Studio to review. If your tab closed, save the project and use Open JSON.')};
+addEventListener('message',e=>{if(e.source===opener&&e.origin===origin&&e.data?.nonce===nonce&&e.data?.type==='received')say('Received by Tree Studio. Switch back to review the map.')});
+addEventListener('pagehide',release);document.onvisibilitychange=()=>{if(document.hidden&&running)release()};update();
+</script></html>
