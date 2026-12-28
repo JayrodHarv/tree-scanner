@@ -10,9 +10,10 @@
 #stage.on:not(.frozen)::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent 49.85%,#ffffff65 50%,transparent 50.15%),linear-gradient(transparent 49.85%,#ffffff65 50%,transparent 50.15%);pointer-events:none}
 #stage.on.reading canvas{visibility:visible}
 [hidden]{display:none!important}#mode{display:flex;gap:6px;margin-bottom:12px}#mode button{padding:8px;font-size:14px}#stage.on.reading:not(.frozen)::after{display:none}#legend{color:#70f7a5}
+#debug{font-size:14px;padding:6px 12px}#debug[aria-pressed=true]{background:#7ef1c4;color:#102020}#diag{font:13px/1.5 system-ui;color:#d4edf8;background:#182634;padding:7px;border-radius:8px;white-space:pre-line}#coverage{width:100%;height:42px;display:block;margin-top:5px}
 </style>
-<header>TREE STUDIO <small>Optical scan</small></header><div id=mode><button id=walk>Continuous walk</button><button id=fixed>Four stops</button></div><nav></nav><div id=stage><video autoplay playsinline webkit-playsinline muted></video><canvas width=640 height=420></canvas></div>
-<progress value=0 max=28></progress><div id=stats></div><small id=meter></small><div><small id=lastPass></small></div><p role=status id=hint>Start the light pattern in Tree Studio. Face the front of the tree, center the trunk and fit the whole tree in view.</p>
+<header>TREE STUDIO <button id=debug aria-pressed=false>Debug: off</button></header><div id=mode><button id=walk>Continuous walk</button><button id=fixed>Four stops</button></div><nav></nav><div id=stage><video autoplay playsinline webkit-playsinline muted></video><canvas width=640 height=420></canvas></div>
+<div hidden id=diag></div><div hidden id=strip><canvas id=coverage width=800 height=84 aria-label="LEDs in strand order"></canvas><small>Strand order · green mapped · gold seen · gray unseen</small></div><progress value=0 max=28></progress><div id=stats></div><small id=meter></small><div><small id=lastPass></small></div><p role=status id=hint>Start the light pattern in Tree Studio. Face the front of the tree, center the trunk and fit the whole tree in view.</p>
 <div class=row><button id=capture>Start camera</button><button hidden id=accept>Keep view</button><button hidden id=stop>Stop</button></div>
 <small id=legend></small>
 <div class=row><button id=return hidden>Return to Studio</button><button id=save disabled>Save project</button></div>
@@ -251,7 +252,7 @@ function receiver(count,walking=false){
     }
     tracks=tracks.filter(tr=>{
       const p=tr.hit;
-      if(!p||p.used>1){tr.hit=null;return t-tr.time<120}
+      if(!p||p.used>1){tr.hit=null;return t-tr.time<220}
       const dt=Math.max(14,t-tr.time);
       tr.vx=.55*tr.vx+.45*(p.x-tr.x)/dt;tr.vy=.55*tr.vy+.45*(p.y-tr.y)/dt;
       tr.x=p.x;tr.y=p.y;tr.time=t;return true;
@@ -264,7 +265,7 @@ function receiver(count,walking=false){
     const spots=blobs(w,h,green);
     follow(spots,t);
     const visible=tracks.filter(p=>p.hit);
-    const result={k,live:visible.filter(p=>p.id!==undefined),tracks:visible};
+    const result={k,spots:spots.length,held:tracks.length-visible.length,green,g,rb,live:visible.filter(p=>p.id!==undefined),tracks:visible};
     if(start===null){
       if(green){greenSince??=t;result.pilot=visible;return result}
       if(greenSince===null||t-greenSince<130||rb<10){greenSince=null;return result}
@@ -295,7 +296,7 @@ function receiver(count,walking=false){
     }
     return result;
   }
-  function frame(a,w,h,t){
+  function frame(a,w,h,t,preview=null){
     if(mask?.length!==w*h){mask=new Uint8Array(w*h);symbol=new Uint8Array(w*h);queue=new Int32Array(w*h);reset()}
     let g=0,rb=0;
     for(let i=0,j=0;i<mask.length;i++,j+=4){
@@ -306,6 +307,8 @@ function receiver(count,walking=false){
       else if(Math.abs(r-b)>38&&Math.max(r,b)>v+15){mask[i]=r>b?1:3;rb++}
       else mask[i]=0;
     }
+    // Copy the exact classification before connected components consume the mask.
+    if(preview)preview.set(mask);
     if(walking)return walkFrame(w,h,t,g,rb);
     if(start===null&&g>=Math.min(25,count*2)&&g>rb){
       greenSince??=t;
@@ -358,7 +361,6 @@ function receiver(count,walking=false){
   return {frame,reset};
 }
 if(typeof module!=='undefined')module.exports={receiver};
-
 // Calibrated sparse reconstruction. World coordinates are the first camera axes
 // (right, down, forward). Scale comes from the initial trunk distance only.
 function walkMap({width,height,distance,fov},count){
@@ -439,6 +441,7 @@ function walkMap({width,height,distance,fov},count){
    }
    if(id>=0&&!claimed.has(id)&&other>2*d+3){tr.highlight=true;claimed.add(id)}
   }
+  return projections;
  }
  const api={poses,seen,add,overlay,raw:cloud.slice(),quality:[],status:'Walk slowly to the right'};
  function seed(points){
@@ -522,8 +525,7 @@ function walkMap({width,height,distance,fov},count){
  return api;
 }
 if(typeof module!=='undefined')module.exports={walkMap};
-
-const $=s=>document.querySelector(s),v=$('video'),c=$('canvas'),g=c.getContext('2d',{willReadFrequently:true}),hint=$('#hint');
+const $=s=>document.querySelector(s),v=$('video'),c=$('#stage canvas'),g=c.getContext('2d',{willReadFrequently:true}),hint=$('#hint');
 const params=new URLSearchParams(location.hash.slice(1)),origin=params.get('from'),nonce=params.get('token');
 const linked=!!(opener&&nonce&&/^https?:\/\/[^/]+$/.test(origin));
 for(const key of ['count','distance','fov'])if(params.has(key))$('#'+key).value=params.get(key);
@@ -535,7 +537,7 @@ function init(){
  const n=+$('#count').value;
  if(!['count','distance','fov'].every(k=>$('#'+k).value&&$('#'+k).checkValidity()))throw Error('Check light count, distance and field of view in Setup.');
  project={version:1,ledCount:n,config:{distance:+$('#distance').value,fov:+$('#fov').value,width:c.width,height:c.height,rotation:-1},views:names.map(()=>Array(n).fill(null)),quality:[],raw:Array(n).fill(null),final:Array(n).fill(null),stale:false};
- model=walking?walkMap(project.config,n):null;
+ model=walking?walkMap(project.config,n):null;if(model)coverage();
  rx=receiver(n,walking);
 }
 const stage=$('#stage'),buffer=document.createElement('canvas'),pixels=buffer.getContext('2d',{willReadFrequently:true});
@@ -551,10 +553,10 @@ function update(){
  for(const [i,b] of [...$('nav').children].entries()){
   b.textContent=names[i]+(project?.views[i].some(Boolean)?' ✓':'');b.setAttribute('aria-current',i===side);b.disabled=busy;
  }
- $('nav').hidden=walking;
+ $('nav').hidden=walking;$('#debug').hidden=!walking;diag.hidden=!walking||!debug;$('#strip').hidden=!walking||!model;if(!busy&&debug)diag.textContent='Start or resume to see the live color mask.';
  $('#fixed').setAttribute('aria-current',!walking);$('#walk').setAttribute('aria-current',walking);
  $('#mode').hidden=running||!!project;
- $('#legend').textContent=walking?'Green: scanned · White: finding ID · Solid green: mapped':'White: tracking · Blue: identified · Amber: check angle · Mint: 3D estimate';
+ $('#legend').textContent=walking?'Green: scanned · White: finding ID · Solid: mapped · Faint squares: projected':'White: tracking · Blue: identified · Amber: check angle · Mint: 3D estimate';
  $('#accept').hidden=!trial;$('#stop').hidden=!running;$('#save').disabled=!seen;
  $('#return').hidden=!linked||!seen;$('#capture').disabled=false;
  if(walking){$('#stop').textContent='Finish';$('#capture').textContent=busy?'Pause':running?'Resume':model?'Continue walk':'Start camera';$('#return').hidden=!linked||!good;$('#save').disabled=!good;return}
@@ -564,7 +566,7 @@ function mark(p,color){g.strokeStyle=color;g.lineWidth=2;g.beginPath();g.arc(p.x
 function release(){clearTimeout(watch);serial++;running=busy=false;v.srcObject?.getTracks().forEach(t=>t.stop());v.srcObject=null;rx?.reset();update()}
 let analyzed=0,started=0,lastReport=0,lastSignal=0,timeout;
 function read(){
- trial=null;busy=true;rx.reset();$('progress').value=0;
+ pins=[];trial=null;busy=true;rx.reset();$('progress').value=0;
  analyzed=0;started=lastSignal=performance.now();lastReport=0;
  $('#meter').textContent='Starting decoder…';say(walking?'Center the whole tree. Wait for the first green markers, then walk slowly right.':`Reading ${names[side]}. Center the trunk and hold still for green.`);update();
  clearInterval(timeout);let previous=-1;
@@ -574,6 +576,34 @@ function read(){
   previous=analyzed;
  },2000);
 }
+let debug=false,maskView,maskImage,pins=[],pinTime=0,diagTime=0;
+const diag=$('#diag');
+$('#debug').onclick=()=>{
+ debug=!debug;$('#debug').setAttribute('aria-pressed',String(debug));
+ $('#debug').textContent=debug?'Debug: on':'Debug: off';
+ diag.hidden=!debug;diag.textContent='Start or resume to see the live color mask.';diagTime=0;
+};
+function drawMask(step,now){
+ const out=maskImage.data;
+ for(let i=0,j=0;i<maskView.length;i++,j+=4){
+  const m=maskView[i];out[j]=m===1?255:m?36:0;out[j+1]=m===2?225:m===3?108:0;out[j+2]=m===3?255:0;out[j+3]=255;
+ }
+ g.putImageData(maskImage,0,0);
+ if(now-diagTime>180||step.points){
+  diagTime=now;
+  diag.textContent=`${step.green?'Green sync':step.k?'Reading code':'Waiting for sync'} · ${step.spots} spots · ${step.tracks.length} tracking · ${step.held} briefly lost
+${step.live.length} visible IDs · ${step.g} green / ${step.rb} red+blue pixels · cutoff 200
+Black = filtered out. Merged lights? Step back. Few dots? Move closer.`;
+ }
+}
+function coverage(){
+ const el=$('#coverage'),ctx=el.getContext('2d'),n=project.ledCount,rows=Math.ceil(n/80);
+ ctx.clearRect(0,0,800,84);
+ for(let id=0;id<n;id++){
+  ctx.fillStyle=project.raw[id]?'#28ff78':model.seen.has(id)?'#ffcc66':'#434c60';
+  ctx.fillRect(id%80*10,Math.floor(id/80)*84/rows,8,Math.max(2,84/rows-2));
+ }
+}
 function handleWalk(step,now){
  if(step.points){
   const added=model.add(step.points);
@@ -582,15 +612,23 @@ function handleWalk(step,now){
    project.walk={poses:model.poses.map(cam=>cam.v),observations:model.poses.map(cam=>Array.from(cam.obs.values(),o=>o.p))};
    for(const input of document.querySelectorAll('input'))input.disabled=true;
   }
-  update();say(model.status);
+  update();coverage();say(model.status);
   $('#lastPass').textContent=`${model.poses.length} registered views · ${step.points.length} IDs this pass`;
  }
  if(step.pilot||step.k||step.points)lastSignal=now;
  if(now-lastPoseUpdate>110){
   for(const p of step.tracks)p.highlight=false;
-  model.overlay(step.tracks);lastPoseUpdate=now;
+  const projected=model.overlay(step.tracks);
+  if(projected){pins=projected.filter(Boolean);pinTime=now}
+  lastPoseUpdate=now;
  }
- // Only paint currently visible objects. An unseen ID remains in the count.
+ if(debug)drawMask(step,now);
+ // Positions are display only. Fade stale estimates rather than painting ghosts on turns.
+ if(now-pinTime<600){
+  g.globalAlpha=.62*Math.min(1,(600-now+pinTime)/350);g.fillStyle='#28ff78';
+  for(const [x,y] of pins)g.fillRect(x-2,y-2,4,4);
+  g.globalAlpha=1;
+ }
  for(const p of step.tracks){
   if(p.id===undefined&&!p.highlight){mark(p,'#ffffff80');continue}
   mark(p,'#28ff78');
@@ -631,7 +669,10 @@ function loop(id,last=-1){
    try{
     pixels.drawImage(v,0,0,c.width,c.height);
     g.clearRect(0,0,c.width,c.height);
-    handle(rx.frame(pixels.getImageData(0,0,c.width,c.height).data,c.width,c.height,time));
+    if(debug&&(!maskImage||maskImage.width!==c.width||maskImage.height!==c.height)){
+     maskImage=g.createImageData(c.width,c.height);maskView=new Uint8Array(c.width*c.height);
+    }
+    handle(rx.frame(pixels.getImageData(0,0,c.width,c.height).data,c.width,c.height,time,debug?maskView:null));
    }catch(e){busy=false;update();say('Frame unavailable. Retry capture. '+e.name)}
   }
  }
