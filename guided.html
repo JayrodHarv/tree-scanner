@@ -11,7 +11,7 @@
 #stage.on.reading canvas{visibility:visible}
 </style>
 <header>TREE STUDIO <small>Optical scan</small></header><nav></nav><div id=stage><video autoplay playsinline webkit-playsinline muted></video><canvas width=640 height=420></canvas></div>
-<progress value=0 max=28></progress><div id=stats></div><small id=meter></small><p role=status id=hint>Start the light pattern in Tree Studio. Face the front of the tree, center the trunk and fit the whole tree in view.</p>
+<progress value=0 max=28></progress><div id=stats></div><small id=meter></small><div><small id=lastPass></small></div><p role=status id=hint>Start the light pattern in Tree Studio. Face the front of the tree, center the trunk and fit the whole tree in view.</p>
 <div class=row><button id=capture>Start camera</button><button hidden id=accept>Keep view</button><button hidden id=stop>Stop</button></div>
 <small>White: tracking · Blue: identified · Amber: check angle · Mint: 3D estimate</small>
 <div class=row><button id=return hidden>Return to Studio</button><button id=save disabled>Save project</button></div>
@@ -136,7 +136,7 @@ function scanEngine() {
 
 // Optical receiver. All times are camera media timestamps in milliseconds.
 function receiver(count){
-  let mask,queue,pilot,start,tracks,k,greenSince;
+  let mask,symbol,queue,pilot,start,tracks,k,greenSince;
   function reset(){pilot=null;start=null;tracks=[];k=0;greenSince=null}
   reset();
   function blobs(w,h,green){
@@ -154,25 +154,56 @@ function receiver(count){
     }
     return out;
   }
+  // Estimate the common shift from pilot positions, rather than requiring each
+  // individual spot to stay within ten pixels of its previous position.
+  let dx=0,dy=0,missed=0;
   function match(spots){
-    const grid=new Map(),key=(x,y)=>Math.floor(x/10)+4096*Math.floor(y/10);
-    for(const p of spots){const b=key(p.x,p.y);if(!grid.has(b))grid.set(b,[]);grid.get(b).push(p)}
+    const grid=new Map(),cell=(x,y)=>Math.floor(x/24)+4096*Math.floor(y/24);
+    for(const p of spots){const b=cell(p.x,p.y);if(!grid.has(b))grid.set(b,[]);grid.get(b).push(p)}
+    function nearby(x,y,visit){
+      const b=cell(x,y);
+      for(const d of [-4096,0,4096])for(const e of [-1,0,1])for(const p of grid.get(b+d+e)||[])visit(p);
+    }
+    const hist=new Map();let top=0,shift;
+    for(const t of tracks)nearby(t.ax+dx,t.ay+dy,p=>{
+      const x=p.x-t.ax,y=p.y-t.ay;
+      if(Math.abs(x-dx)>24||Math.abs(y-dy)>24)return;
+      const key=Math.round(x/3)+4096*Math.round(y/3);
+      const bin=hist.get(key)||{x:0,y:0,n:0};bin.x+=x;bin.y+=y;bin.n++;hist.set(key,bin);
+      if(bin.n>top){shift=bin;top=bin.n}
+    });
+    if(top>=Math.max(3,Math.min(12,tracks.length*.12))){dx=shift.x/top;dy=shift.y/top}
     for(const t of tracks){
-      let best=100,next=Infinity;t.hit=null;
-      const b=key(t.x,t.y);
-      for(const d of [-4096,0,4096])for(const e of [-1,0,1])for(const p of grid.get(b+d+e)||[]){
-        const dist=(p.x-t.x)**2+(p.y-t.y)**2;
+      const x=t.ax+dx,y=t.ay+dy;
+      let best=81,next=Infinity;t.hit=null;
+      nearby(x,y,p=>{
+        const dist=(p.x-x)**2+(p.y-y)**2;
         if(dist<best){next=best;best=dist;t.hit=p}else next=Math.min(next,dist);
-      }
+      });
       if(next<best*1.8+2)t.hit=null;
       if(t.hit)t.hit.used=(t.hit.used||0)+1;
     }
-    tracks=tracks.filter(t=>{
-      const p=t.hit;if(!p||p.used!==1)return false;
-      t.x=p.x;t.y=p.y;
-      if(k%2)return p.bit!==t.bit;
-      t.word|=p.bit<<(k/2);t.bit=p.bit;return true;
-    });
+    for(const t of tracks){
+      const p=t.hit;
+      if(!p||p.used!==1){t.x=t.ax+dx;t.y=t.ay+dy;t.hit=null;continue}
+      t.x=p.x;t.y=p.y;t.last=k;
+      t.samples[k]=p.bit;
+    }
+  }
+  function decodeTrack(t){
+    // One clean half identifies a complementary pair. Never guess a whole bit
+    // or accept two conflicting halves. Keep all four checksum bits mandatory.
+    let word=0,weak=0;
+    for(let i=0;i<28;i+=2){
+      const a=t.samples[i],b=t.samples[i+1];
+      if(a===b)return null;
+      if(a===undefined||b===undefined)weak++;
+      word|=(a??(1-b))<<(i/2);
+    }
+    if(weak>3||t.last<26||t.x<0||t.y<0)return null;
+    const n=word>>4;
+    if(!n||n>count||(word&15)!==((n^(n>>4)^(n>>8))&15))return null;
+    return {id:n-1,x:t.x,y:t.y,confidence:weak?0.45:0.8};
   }
   // A steady view can resolve adjacent lamps even when two blobs merge for a symbol.
   // Store only the pilot pixels, not a ring of full-resolution camera frames.
@@ -203,7 +234,7 @@ function receiver(count){
     return groups;
   }
   function frame(a,w,h,t){
-    if(mask?.length!==w*h){mask=new Uint8Array(w*h);queue=new Int32Array(w*h);reset()}
+    if(mask?.length!==w*h){mask=new Uint8Array(w*h);symbol=new Uint8Array(w*h);queue=new Int32Array(w*h);reset()}
     let g=0,rb=0;
     for(let i=0,j=0;i<mask.length;i++,j+=4){
       const r=a[j],v=a[j+1],b=a[j+2];
@@ -211,40 +242,53 @@ function receiver(count){
       else if(Math.abs(r-b)>38&&Math.max(r,b)>v+15){mask[i]=r>b?1:3;rb++}
       else mask[i]=0;
     }
-    if(g>=Math.min(25,count*2)&&g>rb){
-      if(start!==null)reset();greenSince??=t;
+    if(start===null&&g>=Math.min(25,count*2)&&g>rb){
+      greenSince??=t;
       pixels=[];
       if(g<50000)for(let i=0;i<mask.length;i++)if(mask[i]===2)pixels.push({index:i,word:0});
       pilot=blobs(w,h,true);return {pilot,k:0};
     }
     if(pilot){
-      if(t-greenSince>=140&&rb>=Math.min(10,count*2)){start=t;tracks=pilot.map(p=>({...p,word:0}))}
+      if(t-greenSince>=140&&rb>=Math.min(10,count*2)){start=t;dx=dy=missed=0;tracks=pilot.map(p=>({...p,ax:p.x,ay:p.y,samples:[],last:-1}))}
       pilot=null;greenSince=null;
     }
     if(start===null)return {k:0,green:g,colors:rb};
+    if(t<start||t-start>=28*160){reset();return {miss:true,k:0}}
+    const slot=Math.floor((t-start)/160);
+    if(slot>k){
+      missed+=slot-k;pixels=[];k=slot;
+      if(missed>3){reset();return {miss:true,k:0}}
+    }
     const offset=t-start-k*160;
-    if(offset>126||t<start){reset();return {miss:true,k:0}}
-    if(offset>=44){
+    if(offset>=44&&offset<=136){
+      // Re-align the pixel decoder to the pilot. blobs() consumes its mask.
+      symbol.set(mask);match(blobs(w,h,false));
+      const sx=Math.round(dx),sy=Math.round(dy);
       pixels=pixels.filter(p=>{
-        const color=mask[p.index];if(color!==1&&color!==3)return false;
+        const x=p.index%w+sx;
+        if(x<0||x>=w)return false;
+        const color=symbol[p.index+sx+sy*w];if(color!==1&&color!==3)return false;
         if(k%2)return p.color!==color;
         p.color=color;if(color===3)p.word|=1<<(k/2);return true;
       });
-      match(blobs(w,h,false));k++;
+      k++;
     }
-    if(k<28)return {k,tracks};
+    if(k<28)return {k,tracks:tracks.filter(t=>t.last>=k-2),missed};
     const unique=new Map();
-    for(const {word,x,y} of tracks){
-      const n=word>>4;if(!n||n>count||(word&15)!==((n^(n>>4)^(n>>8))&15))continue;
-      unique.set(n,unique.has(n)?null:{id:n-1,x,y,confidence:0.8});
+    for(const t of tracks){
+      const p=decodeTrack(t);if(!p||p.x>=w||p.y>=h)continue;
+      const n=p.id+1;
+      unique.set(n,unique.has(n)?null:p);
     }
     for(const [n,p] of stationary(w)){
       if(p.size<3)continue;
-      const x=p.x/p.size,y=p.y/p.size,tracked=unique.get(n);
+      const x=p.x/p.size+Math.round(dx),y=p.y/p.size+Math.round(dy),tracked=unique.get(n);
       if(p.split||(tracked&&Math.hypot(x-tracked.x,y-tracked.y)>6))unique.set(n,null);
       else if(!unique.has(n))unique.set(n,{id:n-1,x,y,confidence:0.65});
     }
-    reset();return {points:[...unique.values()].filter(Boolean),k:28};
+    const points=[...unique.values()].filter(Boolean);
+    const stats={anchors:tracks.length,missed,shift:Math.round(Math.hypot(dx,dy)),weak:points.filter(p=>p.confidence<.5).length};
+    reset();return {points,k:28,stats};
   }
   return {frame,reset};
 }
@@ -304,11 +348,15 @@ function handle(step){
   $('#meter').textContent=`${analyzed} frames analyzed · ${rate} fps · ${step.k}/28 symbols`;
   if(now-lastSignal>6500)say('No green sync. Check that the tree is flashing green then red/blue. Fill the frame and avoid colored backgrounds.');
  }
- if(step.miss)say('Frame missed. Hold still for the next green pulse.');
+ if(step.miss){$('#lastPass').textContent='Last pass: too many delayed frames. Retrying automatically.';say('Waiting for the next green pulse.')}
  if(step.pilot)say('Green detected. Hold still.');
  if(step.tracks){for(const p of step.tracks)mark(p,'white');say(`${step.tracks.length} tracks · keep still`)}
  if(!step.points)return;
- if(!step.points.length){say('No codes. Move closer or reduce glare. Waiting for green.');return}
+ if(step.stats){
+  const {anchors,shift,missed,weak}=step.stats;
+  $('#lastPass').textContent=`Last pass: ${anchors} starting spots · ${step.points.length} IDs (${weak} to check) · ${missed} skipped symbols · ${shift}px shift`;
+ }
+ if(!step.points.length){say('No valid IDs. Retrying automatically. Check the tree pattern, focus and glare.');return}
  trial=step.points;busy=false;g.drawImage(buffer,0,0,c.width,c.height);
  for(const p of trial){const q=project.quality[p.id];mark(p,project.raw[p.id]?'#77e6c4':q?.views?'#ffc16d':'#73baff')}
  say(`${trial.length} IDs at ${names[side].toLowerCase()}. Keep this view or retry if spots are missing.`);update();
