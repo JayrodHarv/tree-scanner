@@ -9,14 +9,15 @@
 #stage.on.frozen canvas{background:#080a10}
 #stage.on:not(.frozen)::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent 49.85%,#ffffff65 50%,transparent 50.15%),linear-gradient(transparent 49.85%,#ffffff65 50%,transparent 50.15%);pointer-events:none}
 #stage.on.reading canvas{visibility:visible}
+[hidden]{display:none!important}#mode{display:flex;gap:6px;margin-bottom:12px}#mode button{padding:8px;font-size:14px}#stage.on.reading:not(.frozen)::after{display:none}#legend{color:#70f7a5}
 </style>
-<header>TREE STUDIO <small>Optical scan</small></header><nav></nav><div id=stage><video autoplay playsinline webkit-playsinline muted></video><canvas width=640 height=420></canvas></div>
+<header>TREE STUDIO <small>Optical scan</small></header><div id=mode><button id=walk>Continuous walk</button><button id=fixed>Four stops</button></div><nav></nav><div id=stage><video autoplay playsinline webkit-playsinline muted></video><canvas width=640 height=420></canvas></div>
 <progress value=0 max=28></progress><div id=stats></div><small id=meter></small><div><small id=lastPass></small></div><p role=status id=hint>Start the light pattern in Tree Studio. Face the front of the tree, center the trunk and fit the whole tree in view.</p>
 <div class=row><button id=capture>Start camera</button><button hidden id=accept>Keep view</button><button hidden id=stop>Stop</button></div>
-<small>White: tracking · Blue: identified · Amber: check angle · Mint: 3D estimate</small>
+<small id=legend></small>
 <div class=row><button id=return hidden>Return to Studio</button><button id=save disabled>Save project</button></div>
-<details id=settings><summary>Setup &amp; framing</summary><p>Walk to the tree’s right, then back, then left. Stop at quarter turns. Keep the phone level, centered and at the same height and distance each time. Do not rotate the tree too.</p>
-<label>Lights<input id=count type=number value=550 min=1 max=1023></label><label>Distance to trunk · mm<input id=distance type=number value=1905 min=1 max=1000000></label><label>Horizontal field of view · °<input id=fov type=number min=1 max=179 step=any></label>
+<details id=settings><summary>Setup &amp; framing</summary><p id=guide>Walk to the tree’s right, then back, then left. Stop at quarter turns. Keep the phone level, centered and at the same height and distance each time. Do not rotate the tree too.</p>
+<label>Lights<input id=count type=number value=550 min=1 max=1023></label><label>Initial distance · mm<input id=distance type=number value=1905 min=1 max=1000000></label><label>Horizontal field of view · °<input id=fov type=number min=1 max=179 step=any></label>
 <small>FOV defaults to a rough estimate from orientation. Use your camera’s actual horizontal angle in this orientation if known. The measured distance sets map scale. Keep camera zoom fixed.</small></details>
 <p><small>Colored lights flash during capture. Keep photosensitive viewers away. No video is saved or transmitted. Stop the lights in Tree Studio or with remote Power.</small></p>
 <script>
@@ -135,7 +136,7 @@ function scanEngine() {
 
 
 // Optical receiver. All times are camera media timestamps in milliseconds.
-function receiver(count){
+function receiver(count,walking=false){
   let mask,symbol,queue,pilot,start,tracks,k,greenSince;
   function reset(){pilot=null;start=null;tracks=[];k=0;greenSince=null}
   reset();
@@ -149,7 +150,7 @@ function receiver(count){
         const q=queue[j];x+=q%w;y+=Math.floor(q/w);
         for(const v of [q-1,q+1,q-w,q+w])if(mask[v]===color&&Math.abs(v%w-q%w)<=1){mask[v]=0;queue[end++]=v}
       }
-      if(end>=2&&end<Math.max(100,w*h/200))out.push({x:x/end,y:y/end,bit:color===3?1:0});
+      if(end>=(walking?1:2)&&end<Math.max(100,w*h/200))out.push({x:x/end,y:y/end,bit:color===3?1:0});
       if(out.length>count*3+60)return [];
     }
     return out;
@@ -233,6 +234,67 @@ function receiver(count){
     }
     return groups;
   }
+  // In walk mode follow spots on *every* frame, including the synchronization
+  // pulse. Never assume that a label belongs at the same pixel next frame.
+  function follow(spots,t){
+    const grid=new Map(),key=(x,y)=>Math.floor(x/10)+4096*Math.floor(y/10);
+    for(const p of spots){const b=key(p.x,p.y);if(!grid.has(b))grid.set(b,[]);grid.get(b).push(p)}
+    for(const tr of tracks){
+      const dt=Math.min(100,t-tr.time),x=tr.x+dt*tr.vx,y=tr.y+dt*tr.vy;
+      const b=key(x,y);let best=64,second=Infinity;tr.hit=null;
+      for(const d of [-4096,0,4096])for(const e of [-1,0,1])for(const p of grid.get(b+d+e)||[]){
+        const dist=(x-p.x)**2+(y-p.y)**2;
+        if(dist<best){second=best;best=dist;tr.hit=p}else second=Math.min(second,dist);
+      }
+      if(second<best*1.7+1)tr.hit=null;
+      if(tr.hit)tr.hit.used=(tr.hit.used||0)+1;
+    }
+    tracks=tracks.filter(tr=>{
+      const p=tr.hit;
+      if(!p||p.used>1){tr.hit=null;return t-tr.time<120}
+      const dt=Math.max(14,t-tr.time);
+      tr.vx=.55*tr.vx+.45*(p.x-tr.x)/dt;tr.vy=.55*tr.vy+.45*(p.y-tr.y)/dt;
+      tr.x=p.x;tr.y=p.y;tr.time=t;return true;
+    });
+    if(start===null)for(const p of spots)if(!p.used&&tracks.length<count*2+40)tracks.push({x:p.x,y:p.y,vx:0,vy:0,time:t,hit:p});
+  }
+  function walkFrame(w,h,t,g,rb){
+    const green=g>=Math.min(25,count*2)&&g>rb;
+    if(start!==null&&(t-start>=4480||t<start)){start=null;greenSince=null;k=0}
+    const spots=blobs(w,h,green);
+    follow(spots,t);
+    const visible=tracks.filter(p=>p.hit);
+    const result={k,live:visible.filter(p=>p.id!==undefined),tracks:visible};
+    if(start===null){
+      if(green){greenSince??=t;result.pilot=visible;return result}
+      if(greenSince===null||t-greenSince<130||rb<10){greenSince=null;return result}
+      start=t;greenSince=null;k=0;
+      for(const tr of tracks){tr.samples=[];tr.votes=[];tr.last=-1}
+    }
+    const slot=Math.floor((t-start)/160),offset=t-start-slot*160;
+    // Vote across interior frames so a single blurred exposure need not lose the ID.
+    if(!green&&offset>=25&&offset<=115){
+      for(const tr of visible){
+        const score=(tr.votes[slot]||0)+(tr.hit.bit?1:-1);
+        tr.votes[slot]=score;tr.samples[slot]=score===0?undefined:Number(score>0);tr.last=slot;
+      }
+      k=slot+1;
+    }
+    result.k=k;
+    if(k===28){
+      const unique=new Map();
+      for(const tr of visible){
+        const p=decodeTrack(tr);if(!p)continue;
+        if(tr.id!==undefined&&tr.id!==p.id){delete tr.id;continue}
+        unique.set(p.id,unique.has(p.id)?null:{tr,p});
+      }
+      result.points=[];
+      for(const hit of unique.values())if(hit){hit.tr.id=hit.p.id;result.points.push(hit.p)}
+      result.live=visible.filter(p=>p.id!==undefined);
+      start=null;greenSince=null;k=0;
+    }
+    return result;
+  }
   function frame(a,w,h,t){
     if(mask?.length!==w*h){mask=new Uint8Array(w*h);symbol=new Uint8Array(w*h);queue=new Int32Array(w*h);reset()}
     let g=0,rb=0;
@@ -242,6 +304,7 @@ function receiver(count){
       else if(Math.abs(r-b)>38&&Math.max(r,b)>v+15){mask[i]=r>b?1:3;rb++}
       else mask[i]=0;
     }
+    if(walking)return walkFrame(w,h,t,g,rb);
     if(start===null&&g>=Math.min(25,count*2)&&g>rb){
       greenSince??=t;
       pixels=[];
@@ -294,18 +357,184 @@ function receiver(count){
 }
 if(typeof module!=='undefined')module.exports={receiver};
 
+// Calibrated sparse reconstruction. World coordinates are the first camera axes
+// (right, down, forward). Scale comes from the initial trunk distance only.
+function walkMap({width,height,distance,fov},count){
+ const f=width/2/Math.tan(fov*Math.PI/360),cx=width/2,cy=height/2;
+ const {sin,cos,hypot,abs}=Math;
+ const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+ const diff=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+ const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+ const unit=a=>{const l=hypot(...a)||1;return a.map(x=>x/l)};
+ const median=a=>a.sort((x,y)=>x-y)[a.length>>1];
+ function camera(v){
+  const [a,b,c,...o]=v,x=[cos(a),0,sin(a)],z=[-sin(a)*cos(b),sin(b),cos(a)*cos(b)],y=cross(z,x);
+  const u=x.map((t,i)=>t*cos(c)+y[i]*sin(c)),w=y.map((t,i)=>t*cos(c)-x[i]*sin(c));
+  return {v,o,u,w,z};
+ }
+ function ray(cam,p){return unit(cam.z.map((t,i)=>t+cam.u[i]*(p.x-cx)/f+cam.w[i]*(p.y-cy)/f))}
+ function project(cam,X){const l=diff(X,cam.o),z=dot(l,cam.z);return z>.04?[cx+f*dot(l,cam.u)/z,cy+f*dot(l,cam.w)/z]:[1e4,1e4]}
+ function solve(A,b){
+  for(let i=0;i<b.length;i++){
+   let m=i;for(let j=i+1;j<b.length;j++)if(abs(A[j][i])>abs(A[m][i]))m=j;
+   [A[m],A[i]]=[A[i],A[m]];[b[m],b[i]]=[b[i],b[m]];
+   const d=A[i][i];if(abs(d)<1e-10)return null;
+   for(let j=i;j<b.length;j++)A[i][j]/=d;b[i]/=d;
+   for(let j=0;j<b.length;j++)if(j!==i){const t=A[j][i];for(let k=i;k<b.length;k++)A[j][k]-=t*A[i][k];b[j]-=t*b[i]}
+  }
+  return b;
+ }
+ // Damped robust least squares for small pose vectors, never a dense LED matrix.
+ function fit(seed,residual,limit,iterations=16){
+  let v=seed,lambda=.001;
+  const cost=r=>r.reduce((s,x)=>s+Math.log1p((x/limit)**2),0);
+  for(let iter=0;iter<iterations;iter++){
+   const r=residual(v),J=v.map((_,i)=>{const t=v.slice();t[i]+=1e-5;return residual(t).map((x,j)=>(x-r[j])*1e5)});
+   const A=v.map(()=>v.map(()=>0)),b=v.map(()=>0);
+   for(let j=0;j<r.length;j++){
+    const wt=1/(1+(r[j]/limit)**2);
+    for(let i=0;i<v.length;i++){
+     const d=J[i][j]*wt;b[i]-=r[j]*d;
+     for(let k=0;k<v.length;k++)A[i][k]+=J[k][j]*d;
+    }
+   }
+   for(let i=0;i<v.length;i++)A[i][i]+=lambda*(1+A[i][i]);
+   const delta=solve(A,b);if(!delta||hypot(...delta)<1e-7)break;
+   const next=v.map((x,i)=>x+delta[i]);
+   if(cost(residual(next))<cost(r)){v=next;lambda*=.3}else lambda*=8;
+  }
+  return v;
+ }
+ function intersect(obs){
+  const A=[[0,0,0],[0,0,0],[0,0,0]],b=[0,0,0];
+  for(const {cam,d} of obs)for(let i=0;i<3;i++)for(let j=0;j<3;j++){
+   const a=(i===j?1:0)-d[i]*d[j];A[i][j]+=a;b[i]+=a*cam.o[j];
+  }
+  return solve(A,b);
+ }
+ const err=(o,x)=>{const p=project(o.cam,x);return hypot(p[0]-o.p.x,p[1]-o.p.y)};
+ const poses=[],cloud=Array(count).fill(null),seen=new Set();
+ // Snap previously mapped lights to observed blobs, never draw ghosts in empty space.
+ let livePose,lastPose,projections=[];
+ function overlay(visible){
+  if(poses.length<2)return;
+  const mapped=visible.filter(p=>p.id!==undefined&&api.raw[p.id]);
+  if(mapped.length<12)return;
+  if(lastPose!==poses.length){lastPose=poses.length;livePose=poses.at(-1)}
+  const sample=mapped.filter((_,i)=>i%Math.ceil(mapped.length/45)===0);
+  const residual=v=>{const cam=camera(v),r=[];for(const p of sample){const [x,y]=project(cam,cloud[p.id]);r.push(x-p.x,y-p.y)}return r};
+  const v=fit(livePose.v,residual,5,4),errors=residual(v);
+  if(median(errors.map(abs))>2.5)return;
+  livePose=camera(v);projections=api.raw.map((p,id)=>p?project(livePose,cloud[id]):null);
+  const claimed=new Set(mapped.map(p=>p.id));
+  for(const tr of visible){
+   if(tr.id!==undefined)continue;
+   let id=-1,d=16,other=Infinity;
+   for(let i=0;i<projections.length;i++){
+    const q=projections[i];if(!q)continue;
+    const e=(q[0]-tr.x)**2+(q[1]-tr.y)**2;
+    if(e<d){other=d;d=e;id=i}else other=Math.min(other,e);
+   }
+   if(id>=0&&!claimed.has(id)&&other>2*d+3){tr.highlight=true;claimed.add(id)}
+  }
+ }
+ const api={poses,seen,add,overlay,raw:cloud.slice(),quality:[],status:'Walk slowly to the right'};
+ function seed(points){
+  const pairs=points.filter(p=>poses[0].obs.has(p.id)).map(p=>[poses[0].obs.get(p.id).d,p]);
+  if(pairs.length<16)return null;
+  const residual=v=>{
+   const cam=camera([...v.slice(0,3),1,v[3],v[4]]);
+   return pairs.map(([d,p])=>{const normal=cross(cam.o,d);return f*dot(ray(cam,p),normal)/(hypot(...normal)||1)});
+  };
+  const v=fit([.35,0,0,0,.18],residual,2,24);
+  if(abs(v[0])>1.6||abs(v[1])>.6||abs(v[2])>.6)return null;
+  const cam=camera([...v.slice(0,3),1,v[3],v[4]]),depths=[],angles=[];
+  for(const [d,p] of pairs){
+   const dir=ray(cam,p),a={d,cam:poses[0]},b={d:dir,p,cam},X=intersect([a,b]);
+   if(X&&X[2]>0&&err(b,X)<4){depths.push(X[2]);angles.push(hypot(...cross(d,dir)))}
+  }
+  if(depths.length<pairs.length*.68||median(angles)<.14)return null;
+  const depth=median(depths);return camera([...v.slice(0,3),1/depth,v[3]/depth,v[4]/depth]);
+ }
+ function locate(points){
+  const matches=points.filter(p=>cloud[p.id]);if(matches.length<12)return null;
+  const residual=v=>{const cam=camera(v),out=[];for(const p of matches){const xy=project(cam,cloud[p.id]);out.push(xy[0]-p.x,xy[1]-p.y)}return out};
+  const prev=poses.at(-1).v,prior=poses.at(-2).v;
+  const predicted=prev.map((x,i)=>2*x-prior[i]);
+  const coarse=fit(predicted,residual,18,10),fine=fit(coarse,residual,3,10);
+  const errors=residual(fine);let inliers=0;for(let i=0;i<errors.length;i+=2)if(hypot(errors[i],errors[i+1])<6)inliers++;
+  if(inliers<Math.max(10,matches.length*.55))return null;
+  return camera(fine);
+ }
+ function reconstruct(){
+  const quality=[],world=[];
+  for(let id=0;id<count;id++){
+   const obs=poses.map(c=>c.obs.get(id)).filter(Boolean);
+   const q={views:obs.length,used:0,error:null,weak:true};quality.push(q);
+   if(obs.length<2)continue;
+   let best=0,pair;
+   for(let i=0;i<obs.length;i++)for(let j=0;j<i;j++){
+    const angle=1-dot(obs[i].d,obs[j].d)**2;
+    if(angle>best){best=angle;pair=[obs[i],obs[j]]}
+   }
+   if(best<.015)continue;
+   let X=cloud[id]||intersect(pair);if(!X)continue;
+   let good=obs.filter(o=>err(o,X)<8);
+   // Reconsider an early bad ray using separated pairs as the orbit grows.
+   if(good.length<obs.length*.75&&obs.length>=3){
+    for(let i=0;i<Math.min(obs.length,8);i++){
+     const a=obs[i],b=obs[(i+Math.floor(obs.length/2))%obs.length];
+     if(abs(dot(a.d,b.d))>.99)continue;
+     const candidate=intersect([a,b]);if(!candidate)continue;
+     const inliers=obs.filter(o=>err(o,candidate)<6);
+     if(inliers.length>good.length)good=inliers;
+    }
+   }
+   if(good.length<2||good.length<obs.length*.55)continue;
+   if(!good.some(o=>1-dot(good[0].d,o.d)**2>.01))continue;
+   X=intersect(good);if(!X||hypot(...X)>4)continue;
+   const error=good.reduce((s,o)=>s+err(o,X),0)/good.length;
+   if(error>5)continue;
+   cloud[id]=X;world.push(X);q.used=good.length;q.error=error;q.weak=good.length<3||good.some(o=>o.p.confidence<.5);
+  }
+  api.quality=quality;
+  if(world.length){
+   const center=[0,1,2].map(i=>median(world.map(x=>x[i])));
+   const bottom=Math.max(...world.map(x=>x[1]));
+   api.raw=cloud.map((x,i)=>quality[i].used?[x[0]-center[0],x[2]-center[2],bottom-x[1]].map(t=>t*distance):null);
+  }
+ }
+ function add(points){
+  for(const p of points)seen.add(p.id);
+  if(points.length<16){api.status='Need more visible IDs. Slow down and frame the tree.';return false}
+  if(poses.length>=64){api.status='View limit reached. Finish and review.';return false}
+  const cam=!poses.length?camera([0,0,0,0,0,0]):poses.length===1?seed(points):locate(points);
+  if(!cam){api.status=poses.length<2?'Step sideways to your right. Keep the first lights in view.':'Lost overlap. Return towards the previous angle.';return false}
+  if(poses.length&&hypot(...diff(cam.o,poses.at(-1).o))<.045){api.status='Move sideways for depth.';return false}
+  cam.obs=new Map(points.map(p=>[p.id,{cam,p,d:ray(cam,p)}]));poses.push(cam);
+  reconstruct();
+  if(poses.length===2&&cloud.filter(Boolean).length<12){poses.pop();cloud.fill(null);api.raw=cloud.slice();reconstruct();api.status='Need a wider angle. Step right.';return false}
+  api.status=poses.length===1?'First view saved. Walk slowly right.':'Continue around the tree. Keep the trunk in view.';
+  return true;
+ }
+ return api;
+}
+if(typeof module!=='undefined')module.exports={walkMap};
+
 const $=s=>document.querySelector(s),v=$('video'),c=$('canvas'),g=c.getContext('2d',{willReadFrequently:true}),hint=$('#hint');
 const params=new URLSearchParams(location.hash.slice(1)),origin=params.get('from'),nonce=params.get('token');
 const linked=!!(opener&&nonce&&/^https?:\/\/[^/]+$/.test(origin));
 for(const key of ['count','distance','fov'])if(params.has(key))$('#'+key).value=params.get(key);
 const names=['Front','Right','Back','Left'],engine=scanEngine();
 let side=0,project,rx,trial,serial=0,running=false,busy=false;
+let walking=+($('#count').value)>=16,model,lastPoseUpdate=0;
 const say=s=>hint.textContent=s;
 function init(){
  const n=+$('#count').value;
  if(!['count','distance','fov'].every(k=>$('#'+k).value&&$('#'+k).checkValidity()))throw Error('Check light count, distance and field of view in Setup.');
  project={version:1,ledCount:n,config:{distance:+$('#distance').value,fov:+$('#fov').value,width:c.width,height:c.height,rotation:-1},views:names.map(()=>Array(n).fill(null)),quality:[],raw:Array(n).fill(null),final:Array(n).fill(null),stale:false};
- rx=receiver(n);
+ model=walking?walkMap(project.config,n):null;
+ rx=receiver(n,walking);
 }
 const stage=$('#stage'),buffer=document.createElement('canvas'),pixels=buffer.getContext('2d',{willReadFrequently:true});
 function update(){
@@ -314,14 +543,19 @@ function update(){
  stage.classList.toggle('frozen',!!trial);
  if(!trial)g.clearRect(0,0,c.width,c.height);
  const n=project?.ledCount||+$('#count').value;
- const seen=project?project.quality.filter(q=>q.views).length:0;
+ const seen=model?model.seen.size:project?project.quality.filter(q=>q.views).length:0;
  const good=project?.raw.filter(Boolean).length||0;
  $('#stats').textContent=`${seen} / ${n} seen · ${good} mapped · ${seen-good} need another angle · ${n-seen} unseen`;
  for(const [i,b] of [...$('nav').children].entries()){
   b.textContent=names[i]+(project?.views[i].some(Boolean)?' ✓':'');b.setAttribute('aria-current',i===side);b.disabled=busy;
  }
+ $('nav').hidden=walking;
+ $('#fixed').setAttribute('aria-current',!walking);$('#walk').setAttribute('aria-current',walking);
+ $('#mode').hidden=running||!!project;
+ $('#legend').textContent=walking?'Green: scanned · White: finding ID · Solid green: mapped':'White: tracking · Blue: identified · Amber: check angle · Mint: 3D estimate';
  $('#accept').hidden=!trial;$('#stop').hidden=!running;$('#save').disabled=!seen;
  $('#return').hidden=!linked||!seen;$('#capture').disabled=false;
+ if(walking){$('#stop').textContent='Finish';$('#capture').textContent=busy?'Pause':running?'Resume':model?'Continue walk':'Start camera';$('#return').hidden=!linked||!good;$('#save').disabled=!good;return}
  $('#capture').textContent=busy?'Pause read':trial&&running?'Retry':running?'Read '+names[side]:'Start camera';
 }
 function mark(p,color){g.strokeStyle=color;g.lineWidth=2;g.beginPath();g.arc(p.x,p.y,5,0,7);g.stroke()}
@@ -330,7 +564,7 @@ let analyzed=0,started=0,lastReport=0,lastSignal=0,timeout;
 function read(){
  trial=null;busy=true;rx.reset();$('progress').value=0;
  analyzed=0;started=lastSignal=performance.now();lastReport=0;
- $('#meter').textContent='Starting decoder…';say(`Reading ${names[side]}. Center the trunk and hold still for green.`);update();
+ $('#meter').textContent='Starting decoder…';say(walking?'Center the whole tree. Wait for the first green markers, then walk slowly right.':`Reading ${names[side]}. Center the trunk and hold still for green.`);update();
  clearInterval(timeout);let previous=-1;
  timeout=setInterval(()=>{
   if(!busy){clearInterval(timeout);return}
@@ -338,16 +572,40 @@ function read(){
   previous=analyzed;
  },2000);
 }
+function handleWalk(step,now){
+ if(step.points){
+  const added=model.add(step.points);
+  if(added){
+   project.raw=model.raw;project.final=model.raw.slice();project.quality=model.quality;
+   project.walk={poses:model.poses.map(cam=>cam.v),observations:model.poses.map(cam=>Array.from(cam.obs.values(),o=>o.p))};
+   for(const input of document.querySelectorAll('input'))input.disabled=true;
+  }
+  update();say(model.status);
+  $('#lastPass').textContent=`${model.poses.length} registered views · ${step.points.length} IDs this pass`;
+ }
+ if(step.pilot||step.k||step.points)lastSignal=now;
+ if(now-lastPoseUpdate>110){
+  for(const p of step.tracks)p.highlight=false;
+  model.overlay(step.tracks);lastPoseUpdate=now;
+ }
+ // Only paint currently visible objects. An unseen ID remains in the count.
+ for(const p of step.tracks){
+  if(p.id===undefined&&!p.highlight){mark(p,'#ffffff80');continue}
+  mark(p,'#28ff78');
+  if(p.highlight||project.raw[p.id]){g.fillStyle='#28ff78';g.beginPath();g.arc(p.x,p.y,3,0,7);g.fill()}
+ }
+}
 function handle(step){
  $('progress').value=step.k;
  const now=performance.now();analyzed++;
- if(step.pilot||step.tracks||step.points||step.miss)lastSignal=now;
+ if(!walking&&(step.pilot||step.tracks||step.points||step.miss))lastSignal=now;
  if(now-lastReport>=350||step.points){
   lastReport=now;
   const rate=Math.round(1000*analyzed/Math.max(1,now-started));
   $('#meter').textContent=`${analyzed} frames analyzed · ${rate} fps · ${step.k}/28 symbols`;
   if(now-lastSignal>6500)say('No green sync. Check that the tree is flashing green then red/blue. Fill the frame and avoid colored backgrounds.');
  }
+ if(walking)return handleWalk(step,now);
  if(step.miss){$('#lastPass').textContent='Last pass: too many delayed frames. Retrying automatically.';say('Waiting for the next green pulse.')}
  if(step.pilot)say('Green detected. Hold still.');
  if(step.tracks){for(const p of step.tracks)mark(p,'white');say(`${step.tracks.length} tracks · keep still`)}
@@ -378,7 +636,7 @@ function loop(id,last=-1){
  requestAnimationFrame(()=>loop(id,last));
 }
 $('#capture').onclick=async()=>{
- if(running){if(busy){busy=false;rx.reset();say('Paused. Tap Read when ready.');update()}else read();return}
+ if(running){if(busy){busy=false;rx.reset();say(walking?'Paused. Resume where you stopped.':'Paused. Tap Read when ready.');update()}else read();return}
  if(!navigator.mediaDevices?.getUserMedia){say('Open the downloaded file in your full browser, or use the HTTPS scanner.');return}
  const id=++serial;$('#capture').disabled=true;say('Allow camera access when prompted…');
  try{
@@ -420,7 +678,18 @@ function keep(){
  else{side=next;say(`Move to ${names[side]}. Match the height, distance and framing, then tap Read.`)}
  update();
 }
-$('#accept').onclick=keep;$('#stop').onclick=()=>{release();say('Camera off. Kept views are still here.')};
+$('#accept').onclick=keep;$('#stop').onclick=()=>{
+ release();
+ if(!walking)return say('Camera off. Kept views are still here.');
+ const n=model?.raw.filter(Boolean).length||0;
+ say(n?`${n} mapped. ${linked?'Return to Studio for review.':'Save project and open the JSON in Studio.'} Stop the pattern on the tree.`:'No 3D points yet. Continue the walk with overlapping angles.');
+};
+function mode(value){
+ walking=value;
+ $('#guide').textContent=value?'Walk to your right with the trunk centered and the phone upright. Keep the same lens. Change distance gradually, keep overlapping lights visible and avoid fast turns. The initial distance is for scale.':'Stop at front, right, back and left. Match height, framing and distance.';
+ say(value?'Start the light pattern in Studio. Frame the tree, then walk slowly to your right once the lights turn green on screen.':'Start the light pattern and hold steady for each side.');update();
+}
+$('#walk').onclick=()=>mode(true);$('#fixed').onclick=()=>mode(false);
 for(const [i,name] of names.entries()){
  const b=document.createElement('button');$('nav').append(b);b.onclick=()=>{side=i;trial=null;say(`Face ${name}. A kept retake replaces only this side.`);update()};
 }
@@ -428,5 +697,5 @@ for(const input of document.querySelectorAll('input'))input.onchange=()=>{if(pro
 $('#save').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(project)],{type:'application/json'}));a.download='tree-scan.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000)};
 $('#return').onclick=()=>{release();opener?.postMessage({type:'optical',nonce,project},origin);say('Switch to Tree Studio to review. If your tab closed, save the project and use Open JSON.')};
 addEventListener('message',e=>{if(e.source===opener&&e.origin===origin&&e.data?.nonce===nonce&&e.data?.type==='received')say('Received by Tree Studio. Switch back to review the map.')});
-addEventListener('pagehide',release);document.onvisibilitychange=()=>{if(document.hidden&&running)release()};update();
+addEventListener('pagehide',release);document.onvisibilitychange=()=>{if(document.hidden&&running)release()};mode(walking);
 </script></html>
