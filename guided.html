@@ -1,8 +1,16 @@
 <!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Tree Studio · Guided scan</title>
 <style>
 *{box-sizing:border-box}body{margin:auto;max-width:600px;padding:18px;background:#10131c;color:#f3f4ff;font:16px/1.45 system-ui}header,nav,.row{display:flex;align-items:center;gap:8px;margin:12px 0}header{justify-content:space-between;color:#bcafff;font-weight:700}small,summary{color:#b9bfd1}button,input,a{font:inherit;color:inherit;background:#262b3d;border:1px solid #444962;padding:11px;border-radius:12px;text-align:center;min-width:0}button,a{flex:1;cursor:pointer}a{text-decoration:none}button:disabled{opacity:.48}button[aria-current=true],#capture,#return{background:#bcafff;color:#151229;font-weight:650}nav button{font-size:14px;padding:10px 1px}canvas{width:100%;height:43vh;object-fit:contain;background:#080a10;border-radius:16px}progress{width:100%;accent-color:#77e6c4;height:9px}p{margin:10px 0}label{display:flex;justify-content:space-between;align-items:center;margin:8px 0}input{width:110px}#stats{color:#7eeacc}details{margin:16px 0}#hint{min-height:46px}h2{margin:10px 0}summary{cursor:pointer}
+#stage{position:relative;height:43vh;background:#080a10;border-radius:16px;overflow:hidden}
+#stage video,#stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:transparent}
+#stage canvas{pointer-events:none}
+#stage:not(.on)::after{content:'Tap Start camera to preview';position:absolute;inset:0;display:grid;place-items:center;color:#b9bfd1}
+#stage.on:not(.frozen) canvas{visibility:hidden}
+#stage.on.frozen canvas{background:#080a10}
+#stage.on:not(.frozen)::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent 49.85%,#ffffff65 50%,transparent 50.15%),linear-gradient(transparent 49.85%,#ffffff65 50%,transparent 50.15%);pointer-events:none}
+#stage.on.reading canvas{visibility:visible}
 </style>
-<header>TREE STUDIO <small>Optical scan</small></header><nav></nav><video hidden playsinline muted></video><canvas width=640 height=420></canvas>
+<header>TREE STUDIO <small>Optical scan</small></header><nav></nav><div id=stage><video autoplay playsinline webkit-playsinline muted></video><canvas width=640 height=420></canvas></div>
 <progress value=0 max=28></progress><div id=stats></div><p role=status id=hint>Start the light pattern in Tree Studio. Face the front of the tree, center the trunk and fit the whole tree in view.</p>
 <div class=row><button id=capture>Start camera</button><button hidden id=accept>Keep view</button><button hidden id=stop>Stop</button></div>
 <small>White: tracking · Blue: identified · Amber: check angle · Mint: 3D estimate</small>
@@ -242,7 +250,12 @@ function init(){
  project={version:1,ledCount:n,config:{distance:+$('#distance').value,fov:+$('#fov').value,width:c.width,height:c.height,rotation:-1},views:names.map(()=>Array(n).fill(null)),quality:[],raw:Array(n).fill(null),final:Array(n).fill(null),stale:false};
  rx=receiver(n);
 }
+const stage=$('#stage'),buffer=document.createElement('canvas'),pixels=buffer.getContext('2d',{willReadFrequently:true});
 function update(){
+ stage.classList.toggle('on',running||!!trial);
+ stage.classList.toggle('reading',busy);
+ stage.classList.toggle('frozen',!!trial);
+ if(!trial)g.clearRect(0,0,c.width,c.height);
  const n=project?.ledCount||+$('#count').value;
  const seen=project?project.quality.filter(q=>q.views).length:0;
  const good=project?.raw.filter(Boolean).length||0;
@@ -255,7 +268,7 @@ function update(){
  $('#capture').textContent=busy?'Reading…':trial&&running?'Retry':running?'Read '+names[side]:'Start camera';
 }
 function mark(p,color){g.strokeStyle=color;g.lineWidth=2;g.beginPath();g.arc(p.x,p.y,5,0,7);g.stroke()}
-function release(){serial++;running=busy=false;v.srcObject?.getTracks().forEach(t=>t.stop());v.srcObject=null;rx?.reset();update()}
+function release(){clearTimeout(watch);serial++;running=busy=false;v.srcObject?.getTracks().forEach(t=>t.stop());v.srcObject=null;rx?.reset();update()}
 function read(){trial=null;busy=true;rx.reset();$('progress').value=0;say('Hold still for green, then keep steady for five seconds.');update()}
 function handle(step){
  $('progress').value=step.k;
@@ -264,32 +277,44 @@ function handle(step){
  if(step.tracks){for(const p of step.tracks)mark(p,'white');say(`${step.tracks.length} tracks · keep still`)}
  if(!step.points)return;
  if(!step.points.length){say('No codes. Move closer or reduce glare. Waiting for green.');return}
- trial=step.points;busy=false;
+ trial=step.points;busy=false;g.drawImage(buffer,0,0,c.width,c.height);
  for(const p of trial){const q=project.quality[p.id];mark(p,project.raw[p.id]?'#77e6c4':q?.views?'#ffc16d':'#73baff')}
  say(`${trial.length} IDs at ${names[side].toLowerCase()}. Keep this view or retry if spots are missing.`);update();
 }
-function loop(id,time){
+let watch;
+function loop(id,last=-1){
  if(id!==serial||!running)return;
- if(!trial&&v.readyState>=2){
-  g.drawImage(v,0,0,c.width,c.height);
-  if(busy)handle(rx.frame(g.getImageData(0,0,c.width,c.height).data,c.width,c.height,time));
-  else{g.fillStyle='#ffffff88';g.fillRect(c.width/2,0,1,c.height);g.fillRect(0,c.height/2,c.width,1)}
+ const time=v.currentTime*1000;
+ if(v.readyState>=2&&v.videoWidth&&time!==last){
+  last=time;
+  if(busy&&!trial){
+   try{
+    pixels.drawImage(v,0,0,c.width,c.height);
+    g.clearRect(0,0,c.width,c.height);
+    handle(rx.frame(pixels.getImageData(0,0,c.width,c.height).data,c.width,c.height,time));
+   }catch(e){busy=false;update();say('Frame unavailable. Retry capture. '+e.name)}
+  }
  }
- if(v.requestVideoFrameCallback)v.requestVideoFrameCallback((_,m)=>loop(id,m.mediaTime*1000));else requestAnimationFrame(()=>loop(id,v.currentTime*1000));
+ requestAnimationFrame(()=>loop(id,last));
 }
 $('#capture').onclick=async()=>{
  if(running){read();return}
  if(!navigator.mediaDevices?.getUserMedia){say('Open the downloaded file in your full browser, or use the HTTPS scanner.');return}
- const id=++serial;$('#capture').disabled=true;
+ const id=++serial;$('#capture').disabled=true;say('Allow camera access when prompted…');
  try{
   const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280}}});
   if(id!==serial){s.getTracks().forEach(t=>t.stop());return}
-  v.srcObject=s;await v.play();if(id!==serial)return;
+  v.muted=true;v.playsInline=true;v.srcObject=s;say('Starting live preview…');
+  watch=setTimeout(()=>{if(id===serial){release();say('No video frames. Close other camera apps, check camera permission and tap Start camera again.')}},12000);
+  await v.play();
+  while(id===serial&&(!v.videoWidth||!v.videoHeight||v.readyState<2))await new Promise(done=>setTimeout(done,50));
+  if(id!==serial)return;
+  clearTimeout(watch);
   const scale=800/Math.max(v.videoWidth,v.videoHeight),w=Math.round(v.videoWidth*scale),h=Math.round(v.videoHeight*scale);
   if(project&&(w!==c.width||h!==c.height))throw Error('Restore the original phone orientation.');
-  c.width=w;c.height=h;if(!$('#fov').value)$('#fov').value=w<h?43:65;
-  if(!project)init();running=true;s.getVideoTracks()[0].onended=()=>{if(id===serial)release()};
-  trial=null;say(`Center the trunk and level the phone. Tap Read ${names[side]} when ready.`);update();loop(id,v.currentTime*1000);
+  c.width=buffer.width=w;c.height=buffer.height=h;if(!$('#fov').value)$('#fov').value=w<h?43:65;
+  if(!project)init();running=true;s.getVideoTracks()[0].onended=()=>{if(id===serial){release();say('Camera disconnected. Tap Start camera to reconnect.')}};
+  trial=null;say(`Center the trunk and level the phone. Tap Read ${names[side]} when ready.`);update();loop(id);
  }catch(e){if(id===serial){release();say(e.name==='NotAllowedError'?'Allow camera access in browser settings and retry.':e.message)}}
 };
 function keep(){
